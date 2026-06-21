@@ -925,6 +925,21 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
 #ifdef MPK_ENABLE_VERBOSE
         printf("[SCHD] END_OF_TASK_GRAPH\n");
 #endif
+        // TTFT/TBT profiling: stamp %globaltimer once per completed forward
+        // pass. Exactly one scheduler warp handles each END_OF_TASK_GRAPH, and
+        // only its leader thread writes, so the atomic cursor is uncontended
+        // but kept atomic for safety. slot[0] is the cursor; timestamps land
+        // in slot[1..]. The cursor is pre-zeroed host-side before launch.
+        if (config.iter_timestamps != nullptr) {
+          unsigned long long int t;
+          asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+          unsigned long long int idx =
+              atom_add_release_gpu_u64(&config.iter_timestamps[0], 1);
+          // Guard against overflow of the caller-sized buffer; the Python
+          // layer allocates max_seq_length + 2 slots which always suffices
+          // (prefill iters + decode iters <= max_seq_length).
+          config.iter_timestamps[1 + idx] = t;
+        }
 #ifdef MPK_TEST_MODE
         // Test mode: run task graph exactly once, then terminate.
         // iteration_num stays at 1 throughout the single pass so that
@@ -1186,7 +1201,7 @@ extern "C" void
                            int is_test_mode,
                            std::vector<std::string> model_tensor_names,
                            std::vector<void *> model_tensor_ptrs) {
-  assert(meta_tensors.size() == 11);
+  assert(meta_tensors.size() == 11 || meta_tensors.size() == 12);
 
   // Build global model tensors map from parallel vectors
   assert(model_tensor_names.size() == model_tensor_ptrs.size());
@@ -1211,6 +1226,14 @@ extern "C" void
       static_cast<int *>(meta_tensors[9]);
   global_runtime_config.paged_kv_indices_snapshot =
       static_cast<int *>(meta_tensors[10]);
+  // Optional per-iteration timestamp buffer (TTFT/TBT profiling). Present only
+  // when the Python layer supplies a 12th meta tensor; null otherwise.
+  if (meta_tensors.size() >= 12) {
+    global_runtime_config.iter_timestamps =
+        static_cast<unsigned long long int *>(meta_tensors[11]);
+  } else {
+    global_runtime_config.iter_timestamps = nullptr;
+  }
   global_runtime_config.num_workers = num_workers;
   global_runtime_config.num_local_schedulers = num_local_schedulers;
   global_runtime_config.num_remote_schedulers = num_remote_schedulers;

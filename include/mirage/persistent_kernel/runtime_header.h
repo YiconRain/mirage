@@ -343,6 +343,11 @@ struct RuntimeConfig {
   int *paged_kv_indices_buffer;   // Metadata for LLM serving (paged attention)
   int *paged_kv_indices_snapshot; // Scheduler snapshot for in-place compaction
   int *paged_kv_last_page_len_buffer; // Metadata for LLM serving
+  // Per-iteration timestamp buffer for TTFT/TBT profiling (optional, may be
+  // null). Layout (unsigned long long int): slot[0] = atomic write cursor;
+  // slot[1..] = %globaltimer (ns) captured at each EVENT_END_OF_TASK_GRAPH
+  // boundary, i.e. once per forward pass of the task graph.
+  unsigned long long int *iter_timestamps;
 #if defined(MODE_OFFLINE) || defined(MODE_ONLINE) ||                           \
     defined(MODE_ONLINE_NOTOKEN)
   int *prompt_length;     // Metadata for online/offline serving

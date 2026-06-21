@@ -137,6 +137,15 @@ if __name__ == "__main__":
         default="Give me a short introduction to large language model.",
         help="Custom prompt text to generate from.",
     )
+    parser.add_argument("--bench-output", type=str, default=None,
+        help="Path to write TTFT/TBT/total-time JSON (mpk mode only).")
+    parser.add_argument("--bench-prompt-len", type=int, default=None,
+        help="Override prompt length: pad/truncate tokenized prompt to exactly "
+             "this many tokens (for prompt-length sweeps).")
+    parser.add_argument("--bench-warmup", type=int, default=1,
+        help="Number of warmup mpk() launches before the timed launch.")
+    parser.add_argument("--bench-reps", type=int, default=3,
+        help="Number of timed mpk() launches; median is reported.")
 
     parser.add_argument("--split-kv-cache", action="store_true", help="Use split-kv cache")
     parser.add_argument(
@@ -250,6 +259,20 @@ if __name__ == "__main__":
         messages, tokenize=False, add_generation_prompt=True
     )
     model_inputs = tokenizer([text], return_tensors="pt").to(model.device)
+    # Optional: force an exact prompt length for sweeps. Pad by repeating the
+    # tokenized prompt (cycled) up to the target, or truncate if too long.
+    if args.bench_prompt_len is not None:
+        target = args.bench_prompt_len
+        base = model_inputs.input_ids[0]
+        if base.shape[0] >= target:
+            new_ids = base[:target]
+        else:
+            reps = (target + base.shape[0] - 1) // base.shape[0]
+            new_ids = base.repeat(reps)[:target]
+        model_inputs.input_ids = new_ids.unsqueeze(0)
+    actual_prompt_len = model_inputs.input_ids.shape[-1]
+    assert actual_prompt_len <= args.max_seq_length, (
+        f"prompt_len {actual_prompt_len} > max_seq_length {args.max_seq_length}")
     for r in range(total_num_requests):
         for i in range(model_inputs.input_ids.shape[-1]):
             tokens[r, i] = model_inputs.input_ids[0, i]
@@ -358,11 +381,11 @@ if __name__ == "__main__":
         
         x = mpk.attach_input(torch_tensor=input_tokens, name="input_token")
         cos_pos_embed = mpk.attach_input(
-            torch_tensor=position_embeddings[0][0, :4096, :],
+            torch_tensor=position_embeddings[0][0, :args.max_seq_length, :],
             name="cos_position_embedding",
         )
         sin_pos_embed = mpk.attach_input(
-            torch_tensor=position_embeddings[1][0, :4096, :],
+            torch_tensor=position_embeddings[1][0, :args.max_seq_length, :],
             name="sin_position_embedding",
         )
 
@@ -836,18 +859,44 @@ if __name__ == "__main__":
             print(f"Saved tokens to {save_path}")
 
     else:
-        starter.record()
-        mpk()
-        ender.record()
-        torch.cuda.synchronize()
-        run_time = starter.elapsed_time(ender)
+        prompt_len = prompt_lengths[0].item()
+        mbt = args.max_num_batched_tokens
+        # Number of prefill forward-passes: prompt is consumed mbt tokens/pass.
+        n_prefill = (prompt_len + mbt - 1) // mbt
+
+        def _launch_timed():
+            mpk.reset_requests()
+            torch.cuda.synchronize()
+            starter.record()
+            mpk()
+            ender.record()
+            torch.cuda.synchronize()
+            return starter.elapsed_time(ender)
+
+        # Warmup (untimed)
+        for _ in range(max(0, args.bench_warmup)):
+            _launch_timed()
+
+        # Timed repetitions; keep the run whose total is the median.
+        reps = max(1, args.bench_reps)
+        rep_totals = []
+        rep_ts = []
+        for _ in range(reps):
+            t = _launch_timed()
+            rep_totals.append(t)
+            rep_ts.append(mpk.meta_tensors["iter_timestamps"].cpu().clone())
+        # median index by total time
+        order = sorted(range(reps), key=lambda i: rep_totals[i])
+        med_i = order[len(order) // 2]
+        run_time = rep_totals[med_i]
+        ts_host = rep_ts[med_i]
 
         print("tokens.shape = ", tokens.shape)
         for r in range(total_num_requests):
             generated_ids = tokens[r, : step[r] + 1]
             response = tokenizer.decode(generated_ids, skip_special_tokens=True)
             print(response)
-        
+
         if total_num_requests > 1:
             print(f"Output length of each batch is same: {(step.max() == step.min()).item()}")
 
@@ -855,6 +904,72 @@ if __name__ == "__main__":
               prompt_lengths[0], step.max().item() + 1 - prompt_lengths[0], run_time / (step.max().item() + 1)
             )
         )
+
+        # -------- TTFT / TBT extraction from per-iteration timestamps --------
+        # iter_timestamps[0] = number of recorded boundaries (cursor),
+        # iter_timestamps[1..cursor] = %globaltimer (ns) at each forward pass.
+        # Boundary k fires at the END of forward-pass k. The first boundary
+        # (index 1) is emitted by prepare_kernel before any compute, so it marks
+        # the run start. Boundary (1 + n_prefill) marks completion of the last
+        # prefill pass == first output token ready. Subsequent boundaries are
+        # one decode token each.
+        cursor = int(ts_host[0].item())
+        stamps = [int(ts_host[1 + i].item()) for i in range(cursor)]
+        ttft_ms = None
+        tbt_list_ms = []
+        if cursor >= n_prefill + 1:
+            t_start = stamps[0]
+            t_first = stamps[n_prefill]          # end of last prefill pass
+            ttft_ms = (t_first - t_start) / 1e6   # ns -> ms
+            # decode boundaries: from n_prefill to cursor-1, deltas are per-token
+            for k in range(n_prefill + 1, cursor):
+                tbt_list_ms.append((stamps[k] - stamps[k - 1]) / 1e6)
+
+        def _stats(xs):
+            if not xs:
+                return None
+            s = sorted(xs)
+            n = len(s)
+            mean = sum(s) / n
+            p50 = s[n // 2]
+            p99 = s[min(n - 1, int(round(0.99 * (n - 1))))]
+            return {"mean": mean, "p50": p50, "p99": p99,
+                    "min": s[0], "max": s[-1], "count": n}
+
+        gen_len = int(step.max().item() + 1 - prompt_lengths[0].item())
+        tbt_stats = _stats(tbt_list_ms)
+        print(f"[BENCH] prompt_len={prompt_len} gen_len={gen_len} "
+              f"n_prefill_passes={n_prefill} boundaries={cursor}")
+        print(f"[BENCH] TTFT={ttft_ms:.3f} ms  total={run_time:.3f} ms"
+              if ttft_ms is not None else
+              f"[BENCH] TTFT=NA total={run_time:.3f} ms")
+        if tbt_stats:
+            print(f"[BENCH] TBT mean={tbt_stats['mean']:.4f} "
+                  f"p50={tbt_stats['p50']:.4f} p99={tbt_stats['p99']:.4f} ms "
+                  f"(n={tbt_stats['count']})")
+
+        if args.bench_output and rank == 0:
+            bench = {
+                "model": args.model,
+                "prompt_len": prompt_len,
+                "gen_len": gen_len,
+                "max_num_batched_tokens": mbt,
+                "max_num_batched_requests": args.max_num_batched_requests,
+                "max_seq_length": args.max_seq_length,
+                "n_prefill_passes": n_prefill,
+                "num_boundaries": cursor,
+                "ttft_ms": ttft_ms,
+                "tbt_ms": tbt_stats,
+                "tbt_per_token_ms": tbt_list_ms,
+                "total_time_ms": run_time,
+                "total_time_ms_all_reps": rep_totals,
+                "reps": reps,
+                "warmup": args.bench_warmup,
+            }
+            os.makedirs(os.path.dirname(os.path.abspath(args.bench_output)), exist_ok=True)
+            with open(args.bench_output, "w") as f:
+                json.dump(bench, f, indent=2)
+            print(f"[BENCH] Saved metrics to {args.bench_output}")
 
         # -------- CI dumps outputs to json files ----------
         if save_path and rank == 0:

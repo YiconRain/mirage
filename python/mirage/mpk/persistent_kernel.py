@@ -394,6 +394,13 @@ class PersistentKernel:
         if "paged_kv_indices_snapshot" not in self.meta_tensors:
             self.meta_tensors["paged_kv_indices_snapshot"] = torch.empty(
                 max_num_pages, dtype=torch.int32, device="cuda")
+        # Auto-allocate per-iteration timestamp buffer for TTFT/TBT profiling.
+        # Layout: slot[0] = atomic write cursor (zeroed before each launch),
+        # slot[1..] = %globaltimer (ns) at each forward-pass boundary. Sized
+        # max_seq_length + 2 so prefill+decode iterations never overflow.
+        if "iter_timestamps" not in self.meta_tensors:
+            self.meta_tensors["iter_timestamps"] = torch.zeros(
+                max_seq_length + 2, dtype=torch.int64, device="cuda")
         self.profiler_tensor = profiler_tensor
         self.trace_name = trace_name
         self.use_nvshmem = world_size > 1
@@ -2488,6 +2495,7 @@ class PersistentKernel:
         spec.loader.exec_module(mod)
         self.init_func = getattr(mod, "init_func")
         self.launch_func = getattr(mod, "launch_func")
+        self.init_request_func = getattr(mod, "init_request_func")
         self.finalize_func = getattr(mod, "finalize_func")
         print("Finished megakernel compilation...")
 
@@ -2503,6 +2511,7 @@ class PersistentKernel:
             "paged_kv_indices_buffer",
             "paged_kv_last_page_len_buffer",
             "paged_kv_indices_snapshot",
+            "iter_timestamps",
         ]
         meta_tensors_ptr = []
         for key in expected_order:
@@ -2640,6 +2649,21 @@ class PersistentKernel:
         )
         
         self._is_compiled = True
+
+    def reset_requests(self):
+        """Reset per-request serving state so the offline kernel can be
+        relaunched from scratch (for warmup + repeated timed runs).
+
+        Re-runs init_kernel (zeroes step, request_ids, next_request_id, and the
+        page queue) and clears the per-iteration timestamp cursor. Does NOT
+        touch the prompt tokens already staged in meta_tensors["tokens"]; the
+        caller is responsible for restoring any generated-token slots if needed.
+        """
+        assert self._is_compiled, "compile() must run before reset_requests()"
+        self.init_request_func()
+        if "iter_timestamps" in self.meta_tensors:
+            self.meta_tensors["iter_timestamps"].zero_()
+        torch.cuda.synchronize()
 
     def __call__(self, **kwargs):
         stream = kwargs.get("default_stream", None)
