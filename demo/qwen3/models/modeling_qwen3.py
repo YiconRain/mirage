@@ -211,20 +211,16 @@ class Qwen3Attention(nn.Module):
         self.num_key_value_heads = config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.key_cache, self.value_cache = kv_cache
-        assert kv_cache[0].shape == (
-            config.num_hidden_layers,
-            16,
-            4096,
-            self.num_key_value_heads // world_size,
-            self.head_dim,
-        )
-        assert kv_cache[1].shape == (
-            config.num_hidden_layers,
-            16,
-            4096,
-            self.num_key_value_heads // world_size,
-            self.head_dim,
-        )
+        # max_num_pages and page_size are constructor arguments of Qwen3Model.
+        # Do not hard-code their historical defaults (16, 4096) here: MPK
+        # experiments intentionally use smaller valid page configurations.
+        assert self.key_cache.ndim == 5
+        assert self.value_cache.shape == self.key_cache.shape
+        assert self.key_cache.shape[0] == config.num_hidden_layers
+        assert self.key_cache.shape[1] > 0
+        assert self.key_cache.shape[2] > 0
+        assert self.key_cache.shape[3] == self.num_key_value_heads // world_size
+        assert self.key_cache.shape[4] == self.head_dim
         self.max_position_embeddings = 4096
         self.rope_theta = config.rope_theta
         self.is_causal = True
