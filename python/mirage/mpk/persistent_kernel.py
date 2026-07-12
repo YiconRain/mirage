@@ -2488,6 +2488,7 @@ class PersistentKernel:
         spec.loader.exec_module(mod)
         self.init_func = getattr(mod, "init_func")
         self.launch_func = getattr(mod, "launch_func")
+        self.init_request_func = getattr(mod, "init_request_func")
         self.finalize_func = getattr(mod, "finalize_func")
         print("Finished megakernel compilation...")
 
@@ -2609,6 +2610,7 @@ class PersistentKernel:
         meta_tensors.append(self.meta_tensors["paged_kv_indptr_buffer"])
         meta_tensors.append(self.meta_tensors["paged_kv_indices_buffer"])
         meta_tensors.append(self.meta_tensors["paged_kv_last_page_len_buffer"])
+        meta_tensors.append(self.meta_tensors["paged_kv_indices_snapshot"])
         meta_tensors_ptr = [tensor.data_ptr() for tensor in meta_tensors]
         profiler_buffer_ptr = (
             self.profiler_tensor.data_ptr() if self.profiler_tensor is not None else 0
